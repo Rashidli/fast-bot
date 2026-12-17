@@ -1,0 +1,19 @@
+{
+  "name": "umico-price-bot",
+  "version": "1.0.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "cli": "node fast-bot.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "Umico Business seller panel price bot",
+  "dependencies": {
+    "playwright": "^1.66.0"
+  },
+  "engines": {
+    "node": ">=20.12"
+  }
+}
