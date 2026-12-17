@@ -33,6 +33,8 @@ const SEL = {
 };
 
 class RateLimitError extends Error {}
+/** Qiymət qaydası pozulur (minimum hədd, əsas qiymət) — məhsul ötürülür, təkrar cəhd edilmir. */
+class ValidationError extends Error {}
 class SkuMismatchError extends Error {}
 /** Saxlama düyməsi basıldıqdan SONRA baş verən xəta — təkrar cəhd edilməməlidir. */
 class AfterSaveError extends Error {}
@@ -151,28 +153,123 @@ async function searchOffer(page, sku) {
     return offers[0];
 }
 
+/**
+ * "Satışda" siyahısındakı bütün təklifləri (offer) toplayır — səhifə-səhifə, saytın öz cavablarından.
+ * Qaytarır: [{ offerId, sku, name, retailPrice, oldPrice }]
+ */
+async function collectAllOffers(page, log = () => {}) {
+    const pages = new Map();
+    const onResponse = async (r) => {
+        if (!r.url().includes('/api/q') || r.status() !== 200) return;
+        const body = await r.json().catch(() => null);
+        const meta = body?.meta;
+        if (!meta?.page || !meta?.total_pages || !Array.isArray(body.data)) return;
+        if (!body.data.every(p => Array.isArray(p.attributes?.product_offers))) return;
+        pages.set(meta.page, body);
+    };
+    page.on('response', onResponse);
+    try {
+        await page.goto(`${CONFIG.baseUrl}/account/products/my`);
+        await page.locator(SEL.search).first().waitFor();
+        const merchantId = await page.evaluate(() => localStorage.getItem('partner-ext-id'));
+        if (!merchantId) throw new Error('Mağaza ID (partner-ext-id) tapılmadı');
+
+        const waitForPage = async (n) => {
+            const until = Date.now() + 30000;
+            while (!pages.has(n)) {
+                if (Date.now() > until) throw new Error(`Siyahının ${n}-ci səhifəsi yüklənmədi`);
+                await page.waitForTimeout(200);
+            }
+            return pages.get(n);
+        };
+
+        const first = await waitForPage(1);
+        const totalPages = first.meta.total_pages;
+        const totalEntries = first.meta.total_entries;
+        log(`Siyahı: ${totalEntries} məhsul, ${totalPages} səhifə`);
+
+        // Səhifələmə: "<" oxunun (rotate-180) konteynerinin son elementi ">" düyməsidir
+        const nextBtn = page.locator('.iconify.i-ri\\:arrow-right-s-line.tw\\:rotate-180')
+            .locator('xpath=../..').locator('xpath=./div[last()]');
+        for (let n = 2; n <= totalPages; n++) {
+            await nextBtn.click();
+            await waitForPage(n);
+            await page.waitForTimeout(300);
+        }
+
+        const byId = new Map();
+        for (const body of pages.values()) {
+            for (const p of body.data) {
+                const attrs = p.attributes;
+                for (const o of attrs.product_offers) {
+                    if (o.merchant_uuid !== merchantId || o.deleted || o.active === false) continue;
+                    byId.set(o.id, {
+                        offerId: o.id,
+                        sku: String(o.sku ?? '').trim(),
+                        name: attrs.name_az || '',
+                        retailPrice: round2(Number(o.retail_price)),
+                        oldPrice: o.old_price != null ? round2(Number(o.old_price)) : null,
+                    });
+                }
+            }
+        }
+        const offers = [...byId.values()];
+        if (offers.length < totalEntries) {
+            log(`⚠ Siyahıda ${totalEntries} məhsul göstərilir, ${offers.length} təklif toplandı`);
+        }
+        return offers;
+    } finally {
+        page.off('response', onResponse);
+    }
+}
+
 // ---------- Qiymət forması ----------
 
+/**
+ * Qiymət formasını açır və formanın HƏQİQƏTƏN bu offer-in məlumatı ilə dolduğunu təsdiqləyir.
+ *
+ * Vacib: sayt formanı əvvəlcə əvvəlki açılmış məhsulun məlumatı ilə göstərir (~1.5 s), sonra
+ * GET /product_offers?q[id_in]=<offerId> cavabı gəlir və sahələr yenilənir. Ona görə həmin
+ * cavabı gözləyirik və sahələr cavabla üst-üstə düşənə qədər heç nə oxumuruq.
+ */
 async function openPriceForm(page, offerId, sku) {
-    await page.goto(`${CONFIG.baseUrl}/account/products/my/${offerId}`);
-    const priceField = page.getByTestId(SEL.formDiscountPrice);
-    await priceField.waitFor();
-    // Forma məlumatı asinxron yüklənir — dəyərlər dolana qədər gözlə
-    await page.waitForFunction(([a, b]) => {
-        const s = document.querySelector(`[data-testid="${a}"]`);
-        const p = document.querySelector(`[data-testid="${b}"]`);
-        return s && p && s.value && p.value;
-    }, [SEL.formSku, SEL.formDiscountPrice]);
+    const id = String(offerId);
+    const offerResp = page.waitForResponse(async (r) => {
+        if (!r.url().includes('/api/q') || r.status() !== 200) return false;
+        const body = await r.json().catch(() => null);
+        return Array.isArray(body?.data) && body.data.some(d => d.type === 'product_offer' && String(d.id) === id);
+    }, { timeout: 30000 });
+    offerResp.catch(() => {}); // goto xəta versə, tutulmamış rejection olmasın
 
-    const formSku = (await page.getByTestId(SEL.formSku).inputValue()).trim();
-    if (formSku.toLowerCase() !== sku.trim().toLowerCase()) {
-        throw new SkuMismatchError(`Açılan formadakı Artikul "${formSku}" axtarılan SKU "${sku}" ilə uyğun gəlmir`);
+    await page.goto(`${CONFIG.baseUrl}/account/products/my/${offerId}`);
+    const resp = await offerResp.catch(() => null);
+    if (!resp) throw new Error(`Offer ${offerId} məlumatı yüklənmədi`);
+    const attrs = (await resp.json()).data.find(d => String(d.id) === id).attributes;
+
+    const apiSku = String(attrs.sku ?? '').trim();
+    if (apiSku.toLowerCase() !== sku.trim().toLowerCase()) {
+        throw new SkuMismatchError(`Offer ${offerId}-in SKU-su "${apiSku}", gözlənilən "${sku}"`);
     }
-    const num = async (id) => round2(parseFloat((await page.getByTestId(id).inputValue()).replace(',', '.')));
-    const current = await num(SEL.formDiscountPrice);
-    const oldPrice = await num(SEL.formPrice);
-    if (Number.isNaN(current)) throw new Error('Formadakı endirimli qiymət oxuna bilmədi');
-    return { current, oldPrice: Number.isNaN(oldPrice) ? null : oldPrice };
+    const current = round2(Number(attrs.retail_price));
+    const oldPrice = attrs.old_price != null ? round2(Number(attrs.old_price)) : null;
+    if (Number.isNaN(current)) throw new Error('Serverdən gələn endirimli qiymət oxuna bilmədi');
+
+    // Forma sahələri bu offer-in dəyərlərini göstərənə qədər gözlə (köhnə məhsulun dəyərləri yox)
+    const ok = await page.waitForFunction(([skuId, priceId, wantSku, wantPrice]) => {
+        const s = document.querySelector(`[data-testid="${skuId}"]`);
+        const p = document.querySelector(`[data-testid="${priceId}"]`);
+        if (!s || !p) return false;
+        const price = Math.round(parseFloat(p.value.replace(',', '.')) * 100) / 100;
+        return s.value.trim().toLowerCase() === wantSku && price === wantPrice;
+    }, [SEL.formSku, SEL.formDiscountPrice, sku.trim().toLowerCase(), current], { timeout: 10000 })
+        .then(() => true, () => false);
+
+    if (!ok) {
+        const formSku = await page.getByTestId(SEL.formSku).inputValue().catch(() => '?');
+        const formPrice = await page.getByTestId(SEL.formDiscountPrice).inputValue().catch(() => '?');
+        throw new SkuMismatchError(`Forma bu offer-in məlumatını göstərmir (forma: ${formSku} / ${formPrice}, server: ${apiSku} / ${current})`);
+    }
+    return { current, oldPrice };
 }
 
 async function savePrice(page, target) {
@@ -201,13 +298,16 @@ async function savePrice(page, target) {
 /**
  * Bir SKU-nun endirimli qiymətini dəyişir.
  * offerCache (Map, istəyə bağlı): SKU → offerId; verilərsə axtarış addımı ötürülür.
+ * fixedOfferId (istəyə bağlı): forma birbaşa bu offer ilə açılır, axtarış edilmir (toplu iş üçün).
  */
-async function changePrice(page, { sku, reduction = 0.01, setPrice = null, dryRun = false, offerCache = null, log = () => {} }) {
+async function changePrice(page, { sku, reduction = 0.01, setPrice = null, dryRun = false, offerCache = null, fixedOfferId = null, log = () => {} }) {
     const key = sku.trim().toLowerCase();
-    let offerId = offerCache?.get(key);
+    let offerId = fixedOfferId ?? offerCache?.get(key);
     let form = null;
 
-    if (offerId) {
+    if (fixedOfferId) {
+        form = await openPriceForm(page, fixedOfferId, sku);
+    } else if (offerId) {
         try {
             form = await openPriceForm(page, offerId, sku);
         } catch (e) {
@@ -227,10 +327,10 @@ async function changePrice(page, { sku, reduction = 0.01, setPrice = null, dryRu
 
     const target = setPrice != null ? round2(setPrice) : round2(form.current - reduction);
     if (!(target >= CONFIG.minPrice)) {
-        throw new Error(`Yeni qiymət ${target} minimum həddən (${CONFIG.minPrice}) aşağıdır — dəyişilmədi`);
+        throw new ValidationError(`Yeni qiymət ${target} minimum həddən (${CONFIG.minPrice}) aşağıdır — dəyişilmədi`);
     }
     if (form.oldPrice != null && target >= form.oldPrice) {
-        throw new Error(`Yeni endirimli qiymət ${target} əsas qiymətdən (${form.oldPrice}) kiçik olmalıdır — dəyişilmədi`);
+        throw new ValidationError(`Yeni endirimli qiymət ${target} əsas qiymətdən (${form.oldPrice}) kiçik olmalıdır — dəyişilmədi`);
     }
     const base = { sku, offerId, oldPrice: form.current };
     if (target === form.current) {
@@ -261,6 +361,6 @@ function round2(n) {
 }
 
 module.exports = {
-    CONFIG, RateLimitError, SkuMismatchError, AfterSaveError,
-    checkCredentials, newContext, saveSession, ensureLoggedIn, changePrice, round2,
+    CONFIG, RateLimitError, ValidationError, SkuMismatchError, AfterSaveError,
+    checkCredentials, newContext, saveSession, ensureLoggedIn, changePrice, collectAllOffers, round2,
 };

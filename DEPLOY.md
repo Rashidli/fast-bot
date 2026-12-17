@@ -35,6 +35,9 @@ nano .env
 | `KEEPALIVE_MINUTES` | yox | `10` | Sessiyanın yoxlanılma intervalı |
 | `MIN_PRICE` | yox | `0.01` | Bu qiymətdən aşağı heç vaxt düşmür |
 | `HEADLESS` | yox | `true` | Serverdə `true` saxlayın |
+| `BATCH_INTERVAL_SECONDS` | yox | `20` | Gündəlik toplu işdə iki məhsul arasındakı interval (min 5). `20` = dəqiqədə 3 məhsul |
+| `BATCH_REDUCTION` | yox | `0.01` | Gündəlik toplu işdə hər məhsulun azaldılma məbləği (AZN) |
+| `TZ` | tövsiyə | sistem | `Asia/Baku` — "bu gün" anlayışı (təkrar qoruması) bu saat qurşağı ilə hesablanır |
 
 `.env` və `auth.json` git-ə düşmür. `auth.json` serverdə ilk login zamanı avtomatik yaranır.
 Lokal `auth.json`-u serverə köçürməyə ehtiyac yoxdur.
@@ -68,6 +71,7 @@ ExecStart=/usr/bin/node server.js
 Restart=always
 RestartSec=30
 Environment=NODE_ENV=production
+Environment=TZ=Asia/Baku
 
 [Install]
 WantedBy=multi-user.target
@@ -151,6 +155,64 @@ curl http://127.0.0.1:3000/health
 
 Monitorinq üçün `ok: false` olanda xəbərdarlıq qurun.
 
+### Gündəlik toplu endirim (bütün məhsullar)
+
+`POST /batch` "Satışda" siyahısındakı **bütün** məhsulları toplayır (~1 dəq, 554 məhsul üçün 28 səhifə)
+və məhsulları **bir-bir**, bərabər fasilələrlə emal edir: hər birinin endirimli qiymətini
+`BATCH_REDUCTION` (default 0.01 AZN) azaldır. Sorğu dərhal `202` qaytarır, iş arxa planda gedir.
+
+Default interval **20 s = dəqiqədə 3 məhsul**: 554 məhsul × 20 s ≈ **3 saat 5 dəq**.
+Məhsul sayı artdıqca müddət də artır (məs. 900 məhsul ≈ 5 saat). Dəyişmək üçün `BATCH_INTERVAL_SECONDS`.
+
+```bash
+curl -X POST http://127.0.0.1:3000/batch                  # bugünkü toplu işi başlat
+curl http://127.0.0.1:3000/batch                          # vəziyyət
+curl -X POST http://127.0.0.1:3000/batch/stop             # dayandır
+```
+
+`GET /batch` cavabı:
+```json
+{"date":"2026-12-18","status":"running","total":554,"counts":{"done":120,"pending":432,"skipped":2},
+ "estimatedFinish":"2026-12-18T17:20:00.000Z","problems":[{"sku":"...","status":"skipped","error":"..."}]}
+```
+
+`status`: `collecting` (siyahı toplanır) → `running` → `finished`; həmçinin `stopped`, `failed`, `superseded`, `abandoned`.
+
+Hər məhsulun nəticəsi (`counts`):
+
+| Status | Mənası |
+|---|---|
+| `done` | Azaldıldı və serverdə təsdiqləndi |
+| `skipped` | Qayda pozulurdu (minimum qiymət, əsas qiymətə çatıb, SKU uyğunsuzluğu) — dəyişilmədi |
+| `failed` | Saxlamadan əvvəl xəta — dəyişilmədi |
+| `unknown` | Saxla basıldı, amma təsdiq alınmadı (və ya servis həmin an dayandı) — **əl ilə yoxlayın**, təkrar edilmir |
+
+Qorumalar:
+- **Eyni gün iki dəfə azaltma yoxdur.** Cron təkrar çağırsa: iş gedirsə və ya bitibsə `409` qaytarır.
+  İş dayandırılıb/yarımçıq qalıbsa, yenidən `POST /batch` yalnız **bu gün hələ azaldılmamış** məhsulları emal edir.
+- **Restart-a dözümlü.** Vəziyyət `batch-state.json`-da saxlanılır; servis yenidən başlasa iş qaldığı yerdən davam edir.
+  Emal anında dayanmış məhsul `unknown` olur və təkrar azaldılmır.
+- Rate limit olarsa iş dayanmır — blok bitənə qədər gözləyib davam edir.
+- Toplu iş zamanı `POST /price` sorğuları da işləyir (eyni növbədə, iki məhsul arasında icra olunur).
+
+Test (heç nə dəyişmir): `curl -X POST http://127.0.0.1:3000/batch -H 'Content-Type: application/json' -d '{"dryRun":true,"limit":5,"intervalSeconds":5}'`.
+`limit` / `intervalSeconds` verilən iş "test" sayılır və günün əsas işini bloklamır
+(amma `dryRun` olmadan real azaltma edir və həmin məhsullar bu gün bir daha azaldılmır).
+
+### Cron
+
+```bash
+crontab -e
+```
+```cron
+# Hər gün 08:00-da (server vaxtı) toplu endirimi başlat
+0 8 * * * curl -s -X POST http://127.0.0.1:3000/batch >> /var/log/umico-batch.log 2>&1
+```
+`API_TOKEN` varsa: `curl -s -X POST -H 'Authorization: Bearer <API_TOKEN>' http://127.0.0.1:3000/batch`.
+
+Başlama saatını elə seçin ki, iş gün bitmədən qurtarsın (məs. 08:00 + ~3 saat ≈ 11:05).
+Cron serverin saat qurşağı ilə işləyir — `timedatectl` ilə yoxlayın (`Asia/Baku` tövsiyə olunur).
+
 ## 6. Sürət
 
 | Hal | Vaxt |
@@ -196,6 +258,8 @@ Restart sessiyanı itirmir (`auth.json` saxlanılır), login təkrarlanmır.
 | `Login sorğusu cavabsız qaldı` / HTTP 503 | Cloudflare rate limit. 20+ dəq gözləyin, servisi təkrar-təkrar restart etməyin |
 | `SKU "..." bu mağazada tapılmadı` | SKU səhvdir və ya məhsul aktiv deyil (Satışda bölməsində yoxdur) |
 | `Açılan formadakı Artikul ... uyğun gəlmir` | Keşdəki offer köhnəlib — servis avtomatik yenidən axtarır |
+| `Forma bu offer-in məlumatını göstərmir` | Sayt formanı vaxtında yeniləmədi — heç nə saxlanılmadı; təkrar sınayın |
+| Toplu işdə çox `unknown` | Paneldə həmin məhsulların qiymətini yoxlayın; sayt yavaşdırsa `BATCH_INTERVAL_SECONDS` artırın |
 | `Yeni endirimli qiymət ... əsas qiymətdən kiçik olmalıdır` | Endirimli qiymət əsas qiymətə çatıb; əsas qiyməti paneldə dəyişin |
 | Sayt dizaynı dəyişib, sahələr tapılmır | Selektorlar `umico.js`-də `SEL` obyektindədir (data-testid-lər) |
 | `Executable doesn't exist` | `npx playwright install --with-deps chromium` servis istifadəçisi ilə |

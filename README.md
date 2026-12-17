@@ -26,6 +26,12 @@ curl http://127.0.0.1:3000/health
 
 API-nin tam təsviri: [DEPLOY.md](DEPLOY.md#5-api).
 
+### Gündəlik toplu endirim
+
+Cron gündə bir dəfə `POST /batch` çağırır; servis bütün "Satışda" məhsulların endirimli qiymətini
+**dəqiqədə 3 məhsul** (hər 20 s-dən bir) olmaqla 0.01 AZN azaldır (554 məhsul ≈ 3 saat). Eyni gün heç bir məhsul iki dəfə
+azaldılmır, servis restart olsa iş qaldığı yerdən davam edir. Ətraflı: [DEPLOY.md](DEPLOY.md#gündəlik-toplu-endirim-bütün-məhsullar).
+
 ## CLI
 
 ```bash
@@ -43,7 +49,8 @@ Servis işləyirkən CLI-ni istifadə etməyin (eyni sessiyanı paylaşırlar).
 | Fayl | |
 |---|---|
 | `umico.js` | Əsas məntiq: login/sessiya, məhsulun tapılması, forma, saxlama, yoxlama |
-| `server.js` | Daimi HTTP servis (keep-alive, növbə, offer ID keşi) |
+| `server.js` | Daimi HTTP servis (keep-alive, növbə, offer ID keşi, gündəlik toplu iş) |
+| `batch-state.json` | Toplu işin vəziyyəti (avtomatik yaranır, git-ə düşmür) |
 | `fast-bot.js` | CLI |
 | `auth.json` | Saxlanılmış sessiya (avtomatik yaranır, git-ə düşmür) |
 
